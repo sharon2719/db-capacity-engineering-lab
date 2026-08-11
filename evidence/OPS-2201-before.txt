@@ -1,0 +1,69 @@
+=== Schema / data distribution ===
+$ SHOW INDEX FROM patients;
+Table    Non_unique  Key_name  Seq_in_index  Column_name  Cardinality  Index_type
+patients 0           PRIMARY   1             id           98191        BTREE
+(no index on last_name)
+
+$ SELECT last_name, COUNT(*) c FROM patients GROUP BY last_name ORDER BY c DESC LIMIT 10;
+Johnson 10000
+Williams 10000
+Brown 10000
+Jones 10000
+Garcia 10000
+Miller 10000
+Davis 10000
+Rodriguez 10000
+Martinez 10000
+Smith 10000
+
+$ SELECT COUNT(DISTINCT last_name), COUNT(*) FROM patients;
+distinct_last_names=10   total=100000
+
+=== Query plan (before) ===
+$ EXPLAIN SELECT * FROM patients WHERE last_name = 'Smith';
+id  select_type  table     type  possible_keys  key   key_len  ref   rows   filtered  Extra
+1   SIMPLE       patients  ALL   NULL           NULL  NULL     NULL  98191  10.00     Using where
+
+$ SELECT AVG(LENGTH(notes)), AVG(LENGTH(CONCAT(first_name,last_name,email,diagnosis,notes))) FROM patients LIMIT 1000;
+avg_notes_bytes=197.33   avg_row_bytes=240.52
+
+=== Solo request (uncontended), 1 VU x 20s ===
+http_req_duration: avg=547.89ms min=233.21ms med=520.12ms max=1.13s p(90)=892.44ms p(95)=1.01s
+data_received: 135 MB over 37 requests (~3.6 MB/response)
+
+=== Reproduce-OPS-2201 (200 VUs x 30s) ===
+THRESHOLDS
+  http_req_duration
+  x 'p(95)<300' p(95)=53.69s
+
+TOTAL RESULTS
+  checks_total: 218   3.632252/s
+  checks_succeeded: 100.00%
+  http_req_duration: avg=24.75s min=1.49s med=23.07s max=58.5s p(90)=47.56s p(95)=53.69s p(99)=57.21s
+  http_req_failed: 0.00%
+  data_received: 801 MB (13 MB/s) for 218 requests (~3.7 MB/response)
+  95 iterations interrupted at 60s cutoff (never finished)
+
+=== api/database.js pool config ===
+connectionLimit: 2
+queueLimit: 0  (unbounded queue -- callers wait, they don't get rejected)
+
+=== Disproving the ticket: recent-patients concurrently with the search storm ===
+(200 VUs hitting /api/patients/search + 5 VUs hitting /api/patients/recent, 30s)
+CUSTOM
+  recent_duration: avg=18366ms min=1984ms med=15330ms max=31700ms p(90)=29984ms p(95)=30795ms p(99)=31519ms  count=13
+  search_duration: avg=24251ms min=560ms  med=22315ms max=58839ms p(90)=49601ms p(95)=54251ms p(99)=58273ms count=205
+
+Baseline recent-patients latency (no load): well under 10ms (primary-key ORDER BY ... LIMIT 50).
+Under the search storm: recent-patients median jumps to 15.3s, p95 30.8s -- a >1500x increase.
+The reporter's claim ("recent patients is always fast, even when search is dying") is FALSE.
+Both routes share one mysql2 pool with connectionLimit: 2, so recent-patients queues behind
+the same two connections that search is holding for seconds at a time.
+
+=== Capacity math ===
+Solo service time per search request: W ~= 0.52s (median, uncontended)
+Pool capacity: c = 2 connections
+Theoretical max throughput = c / W = 2 / 0.52s ~= 3.85 req/s
+Measured plateau under 200 concurrent VUs: 3.63 req/s  (matches theory within ~6%)
+=> The bottleneck is NOT the database engine or disk -- it's the 2-slot connection
+   pool serializing everything behind a slow (large-payload, full-scan) query.

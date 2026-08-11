@@ -1,6 +1,6 @@
 # 🧾 On-Call Lab Journal — Regional Health
 
-**Engineer:** ______________________  **Date:** ______________________
+**Engineer:** Sharon Otieno  **Date:** 2026-08-11
 
 This is your investigation notebook. You are on call for the Regional Health
 platform and working the [incident queue](./incidents/README.md). For each
@@ -54,15 +54,17 @@ Capture the control group you'll compare every incident against.
 
 | Metric              | Value |
 |---------------------|-------|
-| Requests/sec (RPS)  |       |
-| p50 latency         |       |
-| p95 latency         |       |
-| p99 latency         |       |
-| Error rate          |       |
-| Peak API heap used  |       |
+| Requests/sec (RPS)  | 48.4 req/s |
+| p50 latency         | 6.16 ms |
+| p95 latency         | 158.4 ms |
+| p99 latency         | 203.9 ms |
+| Error rate          | 0.00% (0/1500) |
+| Peak API heap used  | 35.7 MiB / 160 MiB limit (22.3%) |
+
+Full k6 + `docker stats` output: [`evidence/baseline-k6.txt`](./evidence/baseline-k6.txt)
 
 > SLOs you'll hold the incidents to (target p95, max error rate, RPS floor):
-> ____________________________________________________________________________
+> p95 < 200ms (matches the k6 threshold already in `00-baseline.js`), error rate < 1%, sustained RPS ≥ 45 req/s at 50 concurrent VUs (baseline floor, minus a small margin).
 
 ---
 
@@ -73,32 +75,81 @@ Capture the control group you'll compare every incident against.
 ### Hypothesis
 > From the symptoms alone (fast when isolated, collapses under concurrent
 > searches, other endpoints unaffected), I think the cause is
-> ____________________________________________________________________________
-> because __________________________________________________________________.
+> a missing index on `last_name` forcing a full table scan per search,
+> because a full scan is cheap enough to absorb when only one caller is
+> waiting on it, but becomes the bottleneck once many callers compete for the
+> same finite DB/connection resources at once. I want to specifically check
+> whether "other endpoints unaffected" holds up under evidence, since the API
+> shares one connection pool across all routes.
 
 ### Observation (evidence)
-> Investigate how the database executes the search. Paste what you find:
+> Investigated with `EXPLAIN`, `SHOW INDEX`, and k6. Full detail:
+> [`evidence/OPS-2201-before.txt`](./evidence/OPS-2201-before.txt)
 > ```
->
+> EXPLAIN SELECT * FROM patients WHERE last_name = 'Smith';
+>   type=ALL  key=NULL  rows=98191  filtered=10.00   -- full table scan
+> SHOW INDEX FROM patients;  -- only the PRIMARY key on id; nothing on last_name
+> SELECT COUNT(DISTINCT last_name), COUNT(*) FROM patients;
+>   distinct_last_names=10   total=100000   -- every value matches ~10,000 rows
+> Solo (1 VU) request: avg=548ms med=520ms p95=1.01s -- "fine when isolated" checks out
 > ```
-| Metric (under load) | Value | vs. baseline |
-|---------------------|-------|--------------|
-| p95 latency         |       |              |
-| RPS                 |       |              |
-| Error rate          |       |              |
-| Rows examined / req |       |              |
+| Metric (under load)        | Value  | vs. baseline |
+|-----------------------------|--------|--------------|
+| p95 latency                 | 53.69s | baseline 158ms → **340×** worse |
+| RPS                         | 3.63/s | baseline 48.4/s → **13×** worse |
+| Error rate                  | 0.00%  | unchanged (requests hang, they don't fail) |
+| Rows examined / req         | 98,191 (full table) | baseline: not applicable, but ideal is ≈50 |
+| Data transferred / response | ~3.7 MB | full `SELECT *` over ~10,000 matching rows |
+
+> **Disproving the ticket:** the report claims "recent patients... is always
+> fast, even when search is dying." I ran `/api/patients/recent` (5 VUs)
+> concurrently with the search storm (200 VUs). Its median latency jumped from
+> <10ms (baseline) to **15.3s**, p95 **30.8s** — a >1500× regression. The claim
+> is **false**: `recent` is not immune, it's just less exposed. Both routes
+> share one `mysql2` pool (`connectionLimit: 2`), so `recent` queues behind the
+> same two connections `search` is holding open for seconds at a time.
 
 ### Root cause & mechanism
-> What is the database doing per request, and why does cost blow up with data
-> size and concurrency? Name the mechanism and the data structure involved.
-> Estimate the cost difference between the current behaviour and the ideal one
-> for ~100,000 rows. _________________________________________________________
+> Two compounding mechanisms, not one:
+> 1. **Missing index → full table scan.** `last_name` has no index, so MySQL
+>    scans all ~98,191 rows per request (`type=ALL` in `EXPLAIN`) regardless of
+>    match count.
+> 2. **Terrible selectivity + unbounded payload.** The seed data has only 10
+>    distinct last names for 100,000 patients (10% selectivity) — every search
+>    matches ~10,000 rows, and the query is `SELECT *` (including a `notes`
+>    TEXT field, ~240 bytes/row), so each response serializes/transmits ~3.7MB.
+> 3. **Connection-pool serialization.** `api/database.js` caps the shared
+>    MySQL pool at `connectionLimit: 2` (queue is unbounded — callers wait
+>    instead of erroring). With service time W≈0.52s per (uncontended) query
+>    and only 2 connections, theoretical max throughput = `c/W = 2/0.52s ≈
+>    3.85 req/s`. Measured plateau: **3.63 req/s** — matches within ~6%.
+>    Latency under load is queueing delay (Little's Law), not query cost:
+>    with 200 concurrent callers competing for 2 "lanes," wait time grows
+>    roughly linearly with elapsed time, producing the 53.69s p95.
+> Ideal cost for ~100,000 rows: an index lookup for a specific patient should
+> examine O(log n) ≈ tens of rows via a B-tree, not 98,191 — roughly a
+> **2,000×** difference in rows touched, before even accounting for payload size.
 
 ### Fix & verify
-> The change you made (be specific): ________________________________________
-> Re-run evidence — new query behaviour: ____________________________________
-> New p95: ______  New RPS: ______  Improvement factor: ______×
-> Any trade-off introduced by your fix? ______________________________________
+> The change you made: (1) added `INDEX idx_last_name (last_name)` to the
+> `patients` table (`data-seed/seed.sh`); (2) changed the search query in
+> `api/server.js` from `SELECT *` to explicit columns (dropping the large
+> `notes` field) with `LIMIT 50`, so it returns a sane page instead of every
+> matching row.
+> Re-run evidence — new query behaviour: `EXPLAIN ANALYZE` now shows
+> `Index lookup on patients using idx_last_name`, actual rows=50,
+> actual time≈0.4ms (down from a 98,191-row scan taking 500ms+).
+> Full detail: [`evidence/OPS-2201-after.txt`](./evidence/OPS-2201-after.txt)
+> New p95: **489ms**  New RPS: **611.8/s**  Improvement factor: **110× (p95), 168× (RPS)**
+> Any trade-off introduced by your fix? Yes — p95 is still just over the 300ms
+> SLO threshold. The query itself is now sub-millisecond, so the residual tail
+> is pure connection-pool queueing (`connectionLimit: 2` shared by all
+> routes): effective service time is now ~3.3ms/query, but 200+ concurrent
+> callers still queue for only 2 connections. `recent-patients` under the same
+> storm improved from 15.3s → 401ms median (~38×) but is likewise still
+> pool-bound. Fixing the query was necessary but not sufficient to fully meet
+> the SLO under this offered load — pool sizing is the next lever, and it's
+> exactly the mechanism OPS-2202 investigates.
 
 ---
 

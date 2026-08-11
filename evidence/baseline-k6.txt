@@ -1,0 +1,41 @@
+$ k6 run --summary-trend-stats "avg,min,med,max,p(90),p(95),p(99)" load-tests/00-baseline.js
+
+  █ THRESHOLDS
+
+    http_req_duration
+    ✓ 'p(95)<200' p(95)=158.42ms
+
+    http_req_failed
+    ✓ 'rate<0.01' rate=0.00%
+
+  █ TOTAL RESULTS
+
+    checks_total.......: 1500    48.439012/s
+    checks_succeeded...: 100.00% 1500 out of 1500
+    checks_failed......: 0.00%   0 out of 1500
+
+    ✓ status is 200
+
+    HTTP
+    http_req_duration..............: avg=22.73ms min=2.05ms med=6.16ms max=239.71ms p(90)=58.64ms p(95)=158.42ms p(99)=203.85ms
+      { expected_response:true }...: avg=22.73ms min=2.05ms med=6.16ms max=239.71ms p(90)=58.64ms p(95)=158.42ms p(99)=203.85ms
+    http_req_failed................: 0.00%  0 out of 1500
+    http_reqs......................: 1500   48.439012/s
+
+    EXECUTION
+    iteration_duration.............: avg=1.02s   min=1s     med=1s     max=1.25s    p(90)=1.06s   p(95)=1.17s    p(99)=1.22s
+    iterations.....................: 1500   48.439012/s
+    vus............................: 50     min=50        max=50
+    vus_max........................: 50     min=50        max=50
+
+    NETWORK
+    data_received..................: 28 MB  891 kB/s
+    data_sent......................: 134 kB 4.3 kB/s
+
+running (0m31.0s), 00/50 VUs, 1500 complete and 0 interrupted iterations
+
+$ docker stats --no-stream capacity-api mysql-db mongo-db
+CONTAINER ID   NAME           CPU %     MEM USAGE / LIMIT     MEM %     NET I/O           BLOCK I/O         PIDS
+66c6a47c66fe   capacity-api   0.78%     35.69MiB / 160MiB     22.31%    21.8MB / 27.8MB   0B / 0B           11
+cd0bbe333c96   mysql-db       1.09%     438.9MiB / 7.676GiB   5.58%     290kB / 21.2MB    14.6MB / 438MB    40
+1dbb142f9d61   mongo-db       0.54%     70.71MiB / 7.676GiB   0.90%     2.24kB / 126B     5.06MB / 1.44MB   30

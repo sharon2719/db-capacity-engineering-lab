@@ -1,0 +1,54 @@
+=== Fix applied ===
+1. data-seed/seed.sh: added `INDEX idx_last_name (last_name)` to the patients table DDL.
+2. api/server.js /api/patients/search: changed
+     SELECT * FROM patients WHERE last_name = ?
+   to
+     SELECT id, first_name, last_name, email, diagnosis, created_at
+     FROM patients WHERE last_name = ? LIMIT 50
+
+=== Query plan (after) ===
+$ EXPLAIN SELECT id, first_name, last_name, email, diagnosis, created_at
+  FROM patients WHERE last_name = 'Smith' LIMIT 50;
+id  select_type  table     type  possible_keys   key             key_len  ref    rows   filtered
+1   SIMPLE       patients  ref   idx_last_name    idx_last_name   258      const  17904  100.00
+
+$ EXPLAIN ANALYZE ... (same query)
+-> Limit: 50 row(s)  (actual time=0.396..0.406 rows=50 loops=1)
+    -> Index lookup on patients using idx_last_name (last_name='Smith')
+       (actual time=0.349..0.356 rows=50 loops=1)
+
+Rows examined dropped from 98,191 (full scan) to 50 (index lookup, short-circuited by LIMIT).
+Query time dropped from ~500ms+ to ~0.4ms.
+
+=== Reproduce-OPS-2201 (200 VUs x 30s), after fix ===
+THRESHOLDS
+  http_req_duration
+  x 'p(95)<300' p(95)=489.33ms   (fails threshold, but see analysis below)
+
+TOTAL RESULTS
+  checks_total: 18506   611.801301/s
+  checks_succeeded: 100.00%
+  http_req_duration: avg=324.95ms min=33.05ms med=303.54ms max=1.25s p(90)=441.16ms p(95)=489.33ms p(99)=699.88ms
+  http_req_failed: 0.00%
+  data_received: 145 MB (4.8 MB/s) for 18506 requests (~7.8 KB/response, down from ~3.7 MB)
+
+Improvement factor (p95 latency): 53.69s -> 0.489s  =~ 110x
+Improvement factor (throughput):    3.63/s -> 611.8/s =~ 168x
+
+=== recent-patients during the search storm, after fix ===
+CUSTOM
+  recent_duration: avg=418.7ms min=20.5ms med=401.3ms max=911.9ms p(90)=592.1ms p(95)=654.0ms p(99)=867.7ms count=360
+  search_duration: avg=431.8ms min=11.6ms med=404.1ms max=1059.3ms p(90)=596.3ms p(95)=670.1ms p(99)=902.2ms count=13950
+
+recent-patients median: 15.3s (before) -> 401ms (after), ~38x improvement.
+
+=== Residual trade-off ===
+p95 is now 489ms, still over the 300ms SLO threshold. The query itself is sub-millisecond,
+so this is no longer query cost -- it's pure connection-pool queueing: connectionLimit is
+still 2, and 200+ concurrent callers queue for those 2 connections even though each holds
+one for only a few ms. New effective service time W' ~= connections / throughput =
+2 / 611.8/s ~= 3.3ms, which is consistent with the tiny per-query cost measured above; the
+remaining tail latency comes from queueing depth (Little's Law: L = lambda * W), not from
+the database. This is the same connectionLimit: 2 mechanism implicated in OPS-2202 -- fixing
+the query was necessary but not sufficient to hit the SLO under this offered load; pool
+sizing is the next lever (see OPS-2202 investigation).
