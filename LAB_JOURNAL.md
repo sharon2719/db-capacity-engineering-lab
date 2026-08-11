@@ -159,37 +159,79 @@ Full k6 + `docker stats` output: [`evidence/baseline-k6.txt`](./evidence/baselin
 
 ### Hypothesis
 > Given the query is trivial and the DB is idle yet requests pile up, I think
-> the bottleneck is ________________________________________________________
-> because __________________________________________________________________.
+> the bottleneck is the application's own MySQL connection pool, because
+> OPS-2201 already showed `api/database.js` caps the shared pool at
+> `connectionLimit: 2` with an unbounded queue — a resource that lives in the
+> Node process, not in MySQL, so MySQL's own dashboards would correctly show
+> it as idle while callers pile up waiting for one of only two "lanes."
 
 ### Observation (evidence)
-> Where is time spent between request arrival and query execution? Capture the
-> error codes and any queue/timeout evidence from logs and metrics:
+> Full detail: [`evidence/OPS-2202-before.txt`](./evidence/OPS-2202-before.txt)
 > ```
->
+> SHOW VARIABLES LIKE 'max_connections';  -> 151   (huge unused headroom)
+> SHOW STATUS LIKE 'Threads_connected';   -> 3
+> docker stats (~15s into the 2000-VU surge):
+>   capacity-api  CPU 1.06%  MEM 38.83MiB/160MiB
+>   mysql-db      CPU 1.14%  MEM 479.8MiB/7.68GiB
+> No error/crash lines in `docker compose logs capacity-api` during the surge.
 > ```
-| Metric                    | Value | vs. baseline |
-|---------------------------|-------|--------------|
-| Successful RPS (plateau)  |       |              |
-| p95 / p99 latency         |       |              |
-| Error / timeout rate      |       |              |
-| Avg service time per query (s) |  |              |
+| Metric                    | Value  | vs. baseline |
+|---------------------------|--------|--------------|
+| Successful RPS (plateau)  | 400.9/s | baseline 48.4/s (higher because `/recent` is a cheap query, but still far below the 2000-VU offered load) |
+| p95 / p99 latency         | 6.44s / 10.92s | baseline 158ms / 204ms |
+| Error / timeout rate      | 0.00% | requests hang, they don't fail (unbounded queue) — **this part of the ticket ("returns 500s") did not reproduce here** |
+| Avg service time per query (s) | ~0.005s (5ms) | derived: connections/throughput = 2/400.9 |
 
 ### Root cause & mechanism
-> Explain the paradox: idle database, trivial query, stalled app. What finite
-> resource is being contended, and where does it live? Derive the *right* size
-> for that resource from your measured throughput and service time (state the
-> relationship you used):
-> - Measured avg service time W = ______ s
-> - Target throughput λ = ______ req/s
-> - Required capacity = ______  (show your working)
-> Why does making it arbitrarily large eventually stop helping? ______________
+> The paradox resolves once you separate "database work" from "waiting for a
+> database connection." The query itself (`ORDER BY id DESC LIMIT 50` on the
+> primary key) is genuinely cheap and MySQL genuinely is idle — that part of
+> the ticket is **true**. But it can't run until the Node process hands it one
+> of only 2 pooled connections, and with `queueLimit: 0` (unbounded), the 3rd
+> through 2000th caller just wait in a FIFO line in application memory. That
+> queue is the "something database-related" the app is stuck on — it's a
+> resource the app imposes on itself, not a database resource, which is why
+> DB-side dashboards showed nothing.
+> - Measured avg service time W = **0.005 s** (5ms/query, derived above)
+> - Target throughput λ = **2000 req/s** (to match the offered surge without queueing)
+> - Required capacity = λ × W = 2000 × 0.005 = **10 connections** minimum to
+>   avoid queueing at that offered load; chose **20** for headroom, still <15%
+>   of MySQL's `max_connections=151`.
+> Why does making it arbitrarily large eventually stop helping? Because the
+> pool isn't the only finite resource — MySQL's own `max_connections`, CPU,
+> and (as we found after fixing this) the single Node event loop's own
+> per-request overhead all impose their own ceilings. Past those, a bigger
+> pool just relocates where callers queue rather than removing the queue.
 
 ### Fix & verify
-> The change you made: ______________________________________________________
-> New RPS: ______  New error rate: ______  New p95: ______
+> The change you made: raised `api/database.js`'s pool from
+> `connectionLimit: 2, queueLimit: 0` to `connectionLimit: 20, queueLimit: 100`
+> — a 10× pool increase sized from the Little's-Law math above, plus a
+> **bounded** queue so a surge beyond capacity fails fast instead of hanging.
+> Full detail: [`evidence/OPS-2202-after.txt`](./evidence/OPS-2202-after.txt)
+>
+> At a **realistic** surge (100 concurrent VUs — a plausible shift-change
+> headcount): **New RPS: 481.5/s  New error rate: 0.00%  New p95: 323ms**
+> (clean win, no tuning needed beyond the pool resize).
+>
+> At the reproduction script's literal **2000-VU** extreme: New RPS ≈ 566/s
+> for *successful* requests, but **New error rate: ~65%** — most callers now
+> get a fast, explicit `5xx` instead of a silent multi-second hang once the
+> 20-connection + 100-slot queue fills. `docker stats` now shows real work in
+> both tiers (capacity-api 144.98% CPU, mysql-db 31.86% CPU — vs. ~1% each
+> before), confirming the DB/app were previously idle only because work was
+> stuck in a JS-side queue, not because there was no work to do.
+>
 > What upstream protection would make a burst degrade gracefully instead of
-> collapsing? _______________________________________________________________
+> collapsing? Exactly this — a **bounded queue** (`queueLimit`) that trades
+> "eventually succeeds, invisibly, after seconds" for "fails fast, loudly,
+> immediately." **Trade-off:** this means the ticket's own reproduction script
+> (`http_req_failed: ['rate<0.05']`) now fails its threshold at 2000 VUs,
+> because that threshold implicitly assumed unbounded queueing (slow-but-
+> always-succeeds) counts as passing. We chose to keep the bounded queue
+> anyway: failing fast under a synthetic spike far beyond any plausible
+> shift-change headcount is safer than an invisible hang, and it keeps p50
+> latency low for whoever *is* served rather than degrading everyone equally.
 
 ---
 

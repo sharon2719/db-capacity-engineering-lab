@@ -19,12 +19,17 @@ const MYSQL_CONFIG = {
   password: process.env.MYSQL_PASSWORD || 'labpassword',
   database: process.env.MYSQL_DATABASE || 'capacity_lab',
 
-  // Keep the pool small so we don't overwhelm the database with connections.
+  // Sized from measured load: with ~5ms/query service time, 2 connections
+  // capped throughput at ~400 req/s (c/W) with unbounded queueing, so cheap
+  // requests could wait behind hundreds of others (OPS-2202). 20 connections
+  // is still a small fraction of MySQL's max_connections (151 by default).
+  // queueLimit bounds how many callers wait for a free connection instead of
+  // queueing forever -- once the queue is full, mysql2 rejects immediately.
   waitForConnections: true,
-  connectionLimit: 2,
-  queueLimit: 0,
+  connectionLimit: 20,
+  queueLimit: 100,
   connectTimeout: 10_000,
-  maxIdle: 2,
+  maxIdle: 20,
   idleTimeout: 60_000,
   enableKeepAlive: true,
 };

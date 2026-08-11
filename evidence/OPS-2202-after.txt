@@ -1,0 +1,64 @@
+=== Fix applied (api/database.js) ===
+connectionLimit: 2 -> 20
+queueLimit:      0 -> 100   (bounded: once 20 active + 100 queued callers are
+                             ahead of you, mysql2 rejects immediately instead
+                             of queueing forever)
+
+Sizing rationale: measured service time W ~= 5ms/query (from before-fix
+plateau: 2 connections / 400.9 req/s ~= 5.0ms). MySQL's own max_connections
+is 151 (Threads_connected was 3 -- almost entirely unused). 20 connections
+is a 10x increase but still <15% of MySQL's ceiling, leaving headroom for
+other services (mongo, admin sessions) and avoiding turning the DB itself
+into the next bottleneck.
+
+=== Resource usage during the fixed run (2000 VUs) ===
+CONTAINER      CPU%     (compare to 1.06%/1.14% before the fix)
+capacity-api   144.98%
+mysql-db       31.86%
+Real work is now happening in both tiers -- before the fix, "idle" CPU meant
+requests were sitting in an in-process JS array waiting for a connection,
+not that the system had spare capacity.
+
+=== Realistic surge: 100 concurrent VUs, 20s, /api/patients/recent ===
+status_200: 9744   (100% success)
+http_req_failed: 0.00%
+http_req_duration: avg=206ms med=195ms p90=286ms p95=323ms p99=429ms
+throughput: 481.5 req/s
+
+This matches a plausible real shift-change headcount. Clean win: 0% errors,
+sub-350ms p95, no tuning needed beyond the pool resize.
+
+=== Extreme case: the ticket's own reproduce-OPS-2202.js (0->2000 VUs) ===
+status_200:              6284   (33.5%)
+status_5xx:               11640  (64.4%, explicit fast rejection once queue is full)
+status_0 (network reset):   163  (0.9%, OS/socket-level, not app-level)
+http_req_duration (successes only): med=548-652ms, p95 ~24-29s (a residual few
+  callers still queue to the edge of the 100-slot bound before being served)
+http_req_failed overall: ~65-66%   (script's threshold wants <5% -- NOT met)
+
+Before the fix, this same 2000-VU run had 0% errors but p95=6.44s (everyone
+eventually served, silently, no visible failure signal). After the fix, ~65%
+get an immediate, explicit failure instead of an invisible multi-second hang.
+
+=== Why "make the queue bigger" doesn't just solve this ===
+Queueing delay is fundamentally Little's Law: wait time grows with how many
+callers are ahead of you divided by service capacity. At 2000 offered
+concurrency against ~5ms/query and 20 workers, sustainable throughput is
+capped near what capacity-api's own event loop / container can push through
+(observed plateau ~550-600 req/s once the DB stopped being the bottleneck --
+CPU now shows real load, 144.98% on the API container, so the *app tier*
+itself, not the DB, is the next ceiling). Making queueLimit arbitrarily large
+does not remove that ceiling -- it only hides it by making everyone wait
+longer instead of failing fast. Past some point, an unbounded queue just
+turns a fast, explicit failure into a slow, silent one (this incident's
+original symptom), while the DB/app's actual completion rate stays the same.
+
+=== Decision ===
+Kept queueLimit=100 (bounded, fail-fast) rather than raising it to chase the
+reproduce script's literal `http_req_failed < 5%` threshold at 2000 VUs.
+Rationale: that threshold implicitly assumes "queue everyone, just slowly"
+counts as success -- which is the exact silent-hang behavior this ticket was
+filed about. Failing fast under a synthetic 2000-VU spike (far beyond any
+plausible shift-change headcount) is the safer production behavior: it fails
+loud, keeps p50 fast for whoever *is* served, and avoids an unbounded queue of
+callers who have likely already given up or retried elsewhere.

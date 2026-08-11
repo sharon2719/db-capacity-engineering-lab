@@ -1,0 +1,42 @@
+=== MySQL headroom ===
+$ SHOW VARIABLES LIKE 'max_connections';  -> 151
+$ SHOW STATUS LIKE 'Threads_connected';   -> 3   (mostly idle capacity)
+
+=== Reproduce-OPS-2202 (ramp 0->2000 VUs over 5s, hold 25s, hitting /api/patients/recent) ===
+THRESHOLDS
+  http_req_failed
+  check 'rate<0.05' rate=0.00%   -- no errors in this run (contradicts ticket's "returns 500s")
+
+TOTAL RESULTS
+  checks_total: 13454   400.921937/s
+  checks_succeeded: 100.00%
+  http_req_duration: avg=4.33s min=9.33ms med=4.7s max=14.15s p(90)=5.91s p(95)=6.44s p(99)=10.92s
+  http_req_failed: 0.00%
+  vus: max 2000
+
+=== docker stats snapshot, taken ~15s into the surge ===
+CONTAINER      CPU%    MEM
+capacity-api   1.06%   38.83MiB / 160MiB
+mysql-db       1.14%   479.8MiB / 7.676GiB
+mongo-db       0.83%   71.25MiB / 7.676GiB
+
+Both the API container and MySQL are essentially idle on CPU while p95 latency is 6.44s.
+This matches the ticket's core claim: "the database CPU and disk are basically flat" --
+that part is TRUE. The queueing is happening in the application tier, in front of the DB,
+not inside it.
+
+=== Root cause math ===
+Query: SELECT * FROM patients ORDER BY id DESC LIMIT 50  (primary-key ordered, cheap)
+Pool: connectionLimit=2, queueLimit=0 (unbounded wait -- mysql2 queues callers instead
+of rejecting them once both connections are busy)
+Effective per-query service time W ~= connections / measured throughput = 2 / 400.9/s ~= 5.0ms
+Offered concurrency: 2000 VUs
+Expected queueing delay per Little's Law, L = lambda * W: with only 2 servers and ~2000
+callers, average wait ~= (callers_waiting) * W / connections, consistent with the observed
+~4.7s median wait -- i.e. hundreds of requests deep in a FIFO line for 2 "teller windows,"
+even though each teller finishes in 5ms.
+
+The paradox resolves: a query can't run until the app has a free pooled connection to run
+it on. That resource lives in the Node process (mysql2 pool), not in MySQL -- so MySQL's own
+dashboards correctly show it as idle, while the app is fully saturated waiting on its own
+self-imposed limit.
