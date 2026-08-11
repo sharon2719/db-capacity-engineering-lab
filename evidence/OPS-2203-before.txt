@@ -1,0 +1,54 @@
+=== Code (before) ===
+app.post('/api/hospitals/:id/admit', ...) :
+  conn.beginTransaction()
+  UPDATE hospitals SET available_beds = available_beds - 1 WHERE id = ?
+  await notifyBedRegistry(hospitalId)   // simulated 500ms external network call,
+                                        // executed WHILE the row lock is held
+  conn.commit()
+
+=== Lock evidence while reproduce-OPS-2203.js (500 VUs, same hospital) was running ===
+$ SELECT COUNT(*) FROM performance_schema.data_lock_waits;   -> 190 waiting lock requests
+
+$ SELECT wait_started, wait_age, locked_table, locked_index, locked_type,
+  waiting_lock_mode, waiting_query, blocking_pid FROM sys.innodb_lock_waits LIMIT 5;
+  locked_table=hospitals  locked_index=PRIMARY  locked_type=RECORD
+  waiting_lock_mode=X,REC_NOT_GAP
+  waiting_query: UPDATE hospitals SET available_beds = available_beds - 1 WHERE id = 1
+  wait_age growing past 6-7s per waiter (innodb_lock_wait_timeout = 5s)
+
+=== Actual error signatures observed (curl, 60-200 concurrent admits to hospital 1) ===
+{"error":"ER_LOCK_WAIT_TIMEOUT","message":"Lock wait timeout exceeded; try restarting transaction"}
+{"error":"ERROR","message":"Queue limit reached."}
+(64 lock-wait-timeouts / 57 queue-limit errors out of 200 concurrent requests in one sample)
+
+Prometheus db_errors_total during reproduce-OPS-2203.js:
+  route=/api/hospitals/:id/admit  code=UNKNOWN            26700   (pool queue-limit rejections)
+  route=/api/hospitals/:id/admit  code=ER_LOCK_WAIT_TIMEOUT   106   (genuine DB lock-wait errors)
+
+=== Solo (uncontended) admit latency, hospital row with no other writers ===
+0.556s, 0.542s, 0.552s   -- matches the 500ms mocked notifyBedRegistry() call almost exactly
+
+=== Reproduce-OPS-2203.js (500 VUs, all hitting hospital 1, 30s) ===
+THRESHOLDS
+  http_req_duration  x 'p(95)<1000'  p(95)=327.03ms   (passes only because most requests fail FAST)
+  http_req_failed    x 'rate<0.05'   rate=99.73%
+
+TOTAL RESULTS
+  checks_succeeded: 0.26%  (86 out of 32542)
+  checks_failed:    99.73% (32456 out of 32542)
+  http_req_duration { expected_response:true }: med=36.49s p95=55.07s p99=58.96s
+    (the ~86 that DID succeed had to wait tens of seconds for the row lock)
+  vus: capped near 20 in practice (the OPS-2202 connectionLimit)
+
+=== Capacity math ===
+Critical section length (row lock held for): W ~= 0.55s (dominated by the
+500ms external call held INSIDE the transaction).
+Theoretical max throughput for a SINGLE row, regardless of concurrency:
+  1 / W = 1 / 0.55s ~= 1.8 admits/sec
+This is an InnoDB exclusive record lock (X, REC_NOT_GAP) on the primary key --
+it enforces the transaction-isolation guarantee that no other writer can see
+or modify this row until the holder commits or rolls back. More concurrency
+cannot beat this: a second writer literally cannot proceed until the first
+releases the lock, no matter how many connections or CPU cores are available.
+Different hospitals (different rows) don't contend with each other -- this
+matches the ticket's observation that a different hospital "held up better."

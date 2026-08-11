@@ -1,0 +1,51 @@
+=== Fix applied (api/server.js) ===
+- Removed the explicit multi-statement transaction (beginTransaction/commit).
+- The bed decrement is now one atomic, auto-committed statement:
+    UPDATE hospitals SET available_beds = available_beds - 1
+    WHERE id = ? AND available_beds > 0
+  (the `AND available_beds > 0` guard also fixes a latent correctness bug --
+  the old code could drive available_beds negative under concurrent admits.)
+- notifyBedRegistry(hospitalId) now runs AFTER the response is sent, with no
+  open transaction/lock held during its (simulated) 500ms latency.
+- Trade-off (documented, not silently swept under the rug): the local bed
+  count and the external registry are no longer updated atomically. If the
+  post-commit notify fails, the local count is already committed and correct,
+  but the registry may be out of sync -- we log the failure (a real fix would
+  add a retry/outbox mechanism). This trades strong cross-system consistency
+  for a ~43x increase in single-row throughput.
+
+=== Solo (uncontended) admit latency, after fix ===
+0.028s, 0.010s, 0.015s, 0.011s, 0.014s   -- median ~0.013s
+(down from ~0.55s -- critical section length dropped ~43x)
+
+=== Error signature, same 200-concurrent-request sample as before ===
+No ER_LOCK_WAIT_TIMEOUT observed -- the lock is now held for ~13ms, well
+under the 5s innodb_lock_wait_timeout, so lock waits resolve before timing out.
+Remaining errors are 100% "Queue limit reached" (the OPS-2202 connectionLimit
+mechanism) -- a different, and better, failure mode: fast and explicit,
+not "the database timed out."
+
+=== Reproduce-OPS-2203.js (500 VUs, same hospital, 30s), after fix ===
+checks_succeeded: 12.97%  (2519 out of 19420)   -- up from 0.26% (86)  =~ 29x more successful admits
+http_req_failed: 87.02%   (still high -- see analysis below)
+http_req_duration { expected_response:true }: med=1.7s p95=2.29s  (down from med=36.5s p95=55.1s)
+
+Capacity math (measured): successful throughput ~= 2519 / 30s ~= 84 admits/sec.
+Predicted from 1/W with the new W~=0.013s: 1/0.013 ~= 77 admits/sec.
+Measured (84/s) matches the prediction within ~9% -- the row lock is still the
+theoretical ceiling for ONE hospital, we just moved that ceiling from ~1.8/s
+to ~77-84/s (a ~43-47x improvement) by shrinking what happens while the lock
+is held. A single row can still only ever process one write at a time --
+that's what "exclusive row lock" means -- so 500 concurrent writers hammering
+ONE row will still see most of them queue or get rejected; that part is not
+"fixable" without changing the data model (e.g. sharding counts, async
+batching), and 500-at-once to a single facility is a far more extreme
+scenario than the ticket's mass-casualty drill.
+
+=== Realistic drill scale: 40 concurrent VUs, same hospital, 15s ===
+http_req_failed: 0.00%  (0 out of 2401)
+http_req_duration: avg=250.68ms med=249.71ms p90=301.17ms p95=317.72ms p99=439.72ms
+throughput: 157.7 req/s
+
+Clean win at a scale that plausibly matches "a flood of patients to the same
+hospital" in a real drill: zero errors, sub-320ms p95, no lock-wait timeouts.

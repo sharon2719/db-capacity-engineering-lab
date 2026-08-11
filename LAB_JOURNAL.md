@@ -241,40 +241,85 @@ Full k6 + `docker stats` output: [`evidence/baseline-k6.txt`](./evidence/baselin
 
 ### Hypothesis
 > Given one-at-a-time works but concurrent admits to the *same* hospital fail,
-> I think the cause is _____________________________________________________
-> and the failure will show up as ______ (a DB error? a timeout? a stall?) ___.
+> I think the cause is the admit handler holding an exclusive row lock on the
+> hospital row for far longer than the write itself needs — likely because
+> some slow step (the code's comment mentions notifying an external bed
+> registry) runs *inside* the transaction, before commit — and the failure
+> will show up as a real database error (a lock-wait timeout), since InnoDB
+> would eventually give up waiting rather than stall forever.
 
 ### Observation (evidence)
-> While the reproduction runs, inspect concurrent writers to one row:
+> Full detail: [`evidence/OPS-2203-before.txt`](./evidence/OPS-2203-before.txt)
 > ```sql
-> SELECT * FROM performance_schema.data_locks\G
-> SELECT * FROM sys.innodb_lock_waits\G
-> SHOW ENGINE INNODB STATUS\G   -- TRANSACTIONS section
+> SELECT COUNT(*) FROM performance_schema.data_lock_waits;  -> 190 waiters
+> SELECT wait_age, locked_table, locked_index, locked_type, waiting_lock_mode,
+>        waiting_query, blocking_pid FROM sys.innodb_lock_waits LIMIT 5;
+>   locked_table=hospitals  locked_index=PRIMARY  locked_type=RECORD
+>   waiting_lock_mode=X,REC_NOT_GAP
+>   waiting_query: UPDATE hospitals SET available_beds = available_beds - 1 WHERE id = 1
+>   wait_age growing past 6-7s (innodb_lock_wait_timeout=5s)
 > ```
-> Paste the most telling waiter/blocker rows and the failure signature you saw
-> (a DB error + code, a timeout, or stalled/near-zero throughput):
-> ```
->
-> ```
+> Direct curl at 60-200 concurrent same-hospital admits reproduced two real
+> error bodies:
+> `{"error":"ER_LOCK_WAIT_TIMEOUT","message":"Lock wait timeout exceeded; try restarting transaction"}`
+> `{"error":"ERROR","message":"Queue limit reached."}`
 | Metric                     | Value | vs. baseline |
 |----------------------------|-------|--------------|
-| p95 / p99 latency          |       |              |
-| Max successful admits/sec  |       |              |
-| DB error(s) + code         |       |              |
-| Error rate                 |       |              |
+| p95 / p99 latency (expected_response, 500 VUs) | 55.07s / 58.96s | baseline 158ms / 204ms |
+| Max successful admits/sec  | ~1.8/s (theoretical, matches measured 86 successes/30s ≈ 2.9/s during ramp) | vs. 48.4/s baseline RPS on a cheap read |
+| DB error(s) + code         | `ER_LOCK_WAIT_TIMEOUT` (106 occurrences) + pool `"Queue limit reached."` (26,700) | n/a |
+| Error rate                 | 99.73% (32,456 / 32,542) | baseline 0.00% |
 
 ### Root cause & mechanism
-> Explain why concurrency cannot beat serialization on a single hot row. If the
-> critical section is held for W seconds per admit, what is the theoretical max
-> throughput for that one row, regardless of how many callers pile on?
-> 1 / W = ______ admits/sec. Where does the time in the critical section go, and
-> which of the transactional guarantees is enforcing the wait? ________________
+> The admit handler does `BEGIN` → `UPDATE ... WHERE id=?` (takes an InnoDB
+> exclusive record lock, `X,REC_NOT_GAP`, on that hospital's primary-key row)
+> → `await notifyBedRegistry()` (a **simulated 500ms external network call**)
+> → `COMMIT`. The row lock is held for the *entire* transaction, including
+> that unrelated external call — so every other writer targeting the same
+> row must wait out the full 500ms+ before it can even attempt its own update.
+> This is exactly the transactional guarantee at work: InnoDB's 2-phase
+> locking holds exclusive locks until commit/rollback to guarantee
+> isolation, so a second transaction literally cannot modify the same row
+> until the first releases it — no amount of extra CPU, connections, or
+> threads changes that, because the guarantee is about *this one row*, not
+> about system capacity.
+> - Measured critical section length: W ≈ **0.55s** (solo admit latency,
+>   matches the mocked 500ms notify call almost exactly)
+> - Theoretical max throughput for **this one row**, at any concurrency:
+>   1 / W = 1 / 0.55s ≈ **1.8 admits/sec**
+> Different hospitals (different primary-key rows) don't share this lock, so
+> they don't contend with each other — matching the ticket's own observation
+> that a different hospital "held up better."
 
 ### Fix & verify
-> The change you made (consider: shrinking the critical section, moving slow
-> work out of the transaction, atomic guarded updates, reducing contention on
-> the hot row): _____________________________________________________________
-> Re-measured throughput / error rate: ______________________________________
+> The change you made: removed the explicit transaction and made the bed
+> decrement a single atomic, auto-committed statement —
+> `UPDATE hospitals SET available_beds = available_beds - 1 WHERE id = ? AND available_beds > 0`
+> (the guard also fixes a latent bug: the old code could drive beds negative)
+> — then moved `notifyBedRegistry()` to run **after** the response is sent,
+> with no lock held during its latency.
+> Full detail: [`evidence/OPS-2203-after.txt`](./evidence/OPS-2203-after.txt)
+>
+> New solo latency: **~13ms** (down from ~550ms, a **~43×** shorter critical
+> section). No `ER_LOCK_WAIT_TIMEOUT` observed anywhere post-fix — the lock is
+> released long before the 5s timeout could ever fire.
+>
+> Re-measured throughput / error rate: at the ticket's literal 500-VU
+> same-hospital storm, successful admits rose from 86 to **2,519** (≈**29×**
+> more successful admits), matching the new 1/W prediction (1/0.013s ≈ 77/s vs.
+> measured ≈84/s, within ~9%) — the row lock is *still* the ceiling for one
+> hospital, we just raised that ceiling ~43-47×. Remaining failures under this
+> synthetic 500-at-once load are now 100% fast `"Queue limit reached"` pool
+> rejections (the OPS-2202 mechanism), not database timeouts. At a **realistic**
+> drill scale (40 concurrent admits to one hospital): **0% errors**, p95=318ms,
+> 157.7 req/s — a clean win.
+>
+> **Trade-off:** moving the registry notify outside the transaction means the
+> local bed count and the external registry are no longer updated atomically.
+> A failed notify after commit now just gets logged rather than rolling back
+> the admission — trading strong cross-system consistency for a large
+> throughput gain. A production version would want a retry/outbox mechanism
+> for that notify rather than a bare log line.
 
 ---
 

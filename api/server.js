@@ -118,30 +118,32 @@ app.get('/api/patients/search', async (req, res) => {
 app.post('/api/hospitals/:id/admit', async (req, res) => {
   const hospitalId = Number(req.params.id);
   const pool = getPool();
-  let conn;
   try {
-    conn = await pool.getConnection();
-    await conn.beginTransaction();
-
-    await conn.query(
-      'UPDATE hospitals SET available_beds = available_beds - 1 WHERE id = ?',
+    // Single atomic, auto-committed statement: the row lock is held only for
+    // this update, not for the external notify call below. The guard keeps
+    // the decrement safe against going negative under concurrent admits.
+    const [result] = await pool.query(
+      'UPDATE hospitals SET available_beds = available_beds - 1 WHERE id = ? AND available_beds > 0',
       [hospitalId]
     );
-
-    // Notify the external regional bed registry of the new count before we
-    // commit (simulated here with a network round-trip latency).
-    await notifyBedRegistry(hospitalId);
-
-    await conn.commit();
-    res.json({ status: 'admitted', hospitalId });
-  } catch (err) {
-    if (conn) {
-      try { await conn.rollback(); } catch (_) { /* ignore */ }
+    if (result.affectedRows === 0) {
+      return res.status(409).json({ error: 'NO_BEDS_AVAILABLE', hospitalId });
     }
+
+    res.json({ status: 'admitted', hospitalId });
+
+    // Notify the external regional bed registry after the bed count is
+    // already committed, so a slow/failed registry call can no longer hold
+    // the hospital row's lock. Trade-off: the local count and the registry
+    // are no longer updated atomically -- a failed notify here needs a retry
+    // path (e.g. outbox table) to stay eventually consistent; for now we log it.
+    notifyBedRegistry(hospitalId).catch((err) => {
+      dbErrorsTotal.inc({ route: '/api/hospitals/:id/admit:notify', code: err.code || 'UNKNOWN' });
+      console.error(`bed registry notify failed for hospital ${hospitalId}: ${err.message}`);
+    });
+  } catch (err) {
     dbErrorsTotal.inc({ route: '/api/hospitals/:id/admit', code: err.code || 'UNKNOWN' });
     res.status(500).json({ error: err.code || 'ERROR', message: err.message });
-  } finally {
-    if (conn) conn.release();
   }
 });
 
