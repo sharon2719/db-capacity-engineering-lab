@@ -329,41 +329,96 @@ Full k6 + `docker stats` output: [`evidence/baseline-k6.txt`](./evidence/baselin
 
 ### Hypothesis
 > Given memory spikes right before each restart and only the big export is
-> affected, I think the cause is ___________________________________________
-> because __________________________________________________________________.
+> affected, I think the cause is the export endpoint loading the entire
+> patient table into memory in one `SELECT *` with no `LIMIT`, then building
+> one giant JSON response, because the endpoint's own comment says "full
+> patient export" and the ticket says it's correlated with the table's
+> growth (~100,000 rows and climbing) — classic O(N) memory that gets worse
+> as data grows, with no code change required to make it fail sooner.
 
 ### Observation (evidence)
-> Watch `nodejs_heap_size_used_bytes`, GC pauses, and restarts:
+> Full detail: [`evidence/OPS-2204-before.txt`](./evidence/OPS-2204-before.txt)
 > ```bash
-> docker stats
-> docker compose logs -f capacity-api
+> docker stats  # MEM% hit 99.93-99.94% within ~10-20s of the reproduction starting
+> docker inspect capacity-api --format '{{.State.Status}} RestartCount={{.RestartCount}} OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}}'
+>   -> caught directly mid-transition: restarting RestartCount=2 OOMKilled=true ExitCode=137
+> docker logs capacity-api  # only "capacity-api listening on :3000" repeated once per
+>   restart -- no app-level error line; this is a hard kernel kill, not a caught error.
 > ```
-| Metric                          | Value |
+| Metric                          | Value | 
 |---------------------------------|-------|
-| Approx. payload size per request|       |
-| Peak heap before crash          |       |
-| Time-to-first-crash             |       |
-| Container restart count         |       |
-| GC pause trend                  |       |
+| Approx. payload size per request| ~24MB+ raw column data (100,000 rows × ~240 bytes/row) plus a full duplicate as the built JSON string/response buffer |
+| Peak heap before crash          | pinned at 159.9/160MiB (99.9%+ MEM) within ~10-20s |
+| Time-to-first-crash             | <20s into the 2-minute, 50-VU reproduction |
+| Container restart count         | 0 → 4 over the full 2-minute run (`restart: unless-stopped` crash-loop) |
+| GC pause trend                  | not applicable — V8's `--max-old-space-size=256` lets it believe it can grow past the container's real 160MB cgroup limit, so it never feels enough pressure to GC aggressively before the kernel OOM-killer intervenes first |
 
-> Paste the crash / exit log lines:
-> ```
->
-> ```
+> Also tested the ticket's claim that it "takes down *other* users' requests
+> too": ran the export storm (50 VUs) concurrently with `/api/patients/recent`
+> (5 VUs). Result: `recent` — normally <10ms — got both outright errors (5)
+> and slow successes (avg 5.85s). **Confirmed**: the whole process gets
+> OOM-killed and restarted, taking every in-flight request down with it,
+> regardless of which endpoint it was for.
 
 ### Root cause & mechanism
-> Estimate per-row size, then the full payload: rows × bytes/row = ______ MB.
-> With C concurrent callers, peak resident memory ≈ ______ MB — compare to the
-> container's memory budget (160MB locally / 256MB in prod). Explain what happens
-> to GC frequency, CPU, and
-> throughput as live heap approaches the limit, and why the current approach
-> uses O(N) memory while a better one could use far less. ____________________
+> `SELECT * FROM patients` with no `LIMIT` pulls all ~100,000 rows into one
+> JS array, then `res.json()` serializes the *entire* array into one JSON
+> string/buffer before sending anything — so at peak, both the row-object
+> array **and** its full JSON serialization are alive in memory
+> simultaneously, for a single request.
+> Estimate: rows × bytes/row = 100,000 × ~240 bytes ≈ **24MB** of raw column
+> data alone; accounting for the JSON string, V8 object overhead, and the
+> driver's own buffers, peak memory for one export easily reaches several
+> times that. With C concurrent callers (or an ETL job retrying after a
+> timeout), peak resident memory ≈ C × (that per-request peak) — it does not
+> take many concurrent/retried exports to exceed the 160MB local budget (or
+> the 256MB production one). As live heap approaches the cgroup limit, V8
+> doesn't necessarily GC harder first — here it's actively told (via
+> `NODE_OPTIONS=--max-old-space-size=256`) that it has headroom the container
+> doesn't actually have, so the *kernel* OOM-killer fires before V8 ever
+> feels enough memory pressure to collect. The fix isn't "make the container
+> bigger" — it's that this approach uses **O(N)** memory (N = table size) when
+> the client only ever needs to see, and the server only ever needs to hold,
+> a small bounded window of rows at a time.
 
 ### Fix & verify
-> The change you made (consider: bounding how much of the result set is in
-> memory at once, streaming to the response, sensible page sizes, compression):
-> ____________________________________________________________________________
-> Re-run evidence — new peak heap: ______  restarts: ______  error rate: ______
+> The change you made: replaced the single unbounded query with **keyset-
+> paginated batches** of 1000 rows (`WHERE id > ? ORDER BY id LIMIT 1000`),
+> writing rows to the response as each batch arrives via the ordinary
+> `pool.query()` API, and **awaiting the response's `drain` event** before
+> fetching more when the client is a slow reader — so peak memory is bounded
+> by batch size, not table size, for both a fast DB and a slow client.
+> Full detail: [`evidence/OPS-2204-after.txt`](./evidence/OPS-2204-after.txt)
+>
+> **Two dead ends on the way here, kept because they're instructive:** (1) a
+> raw `mysql2` connection-streaming version fixed the crash but leaked a pool
+> connection every time a client disconnected mid-stream (backpressure
+> `pause()` waiting for a `drain` that a dead socket never sends) — enough
+> aborted clients silently wedged the *entire* service (0% CPU, 0 restarts,
+> but every route hung) — a worse failure than the crash it fixed, because
+> nothing signals it. (2) Patching that by manually destroying the raw pooled
+> connection on disconnect corrupted the pool's own bookkeeping instead
+> (`Threads_connected` on MySQL dropped to 0 and never recovered). Discarded
+> both in favor of never touching raw connection internals — the final fix
+> uses only the same safe `pool.query()` every other route already uses.
+>
+> Re-run evidence — new peak heap: **bounded**, `docker stats` MEM%
+> fluctuated 26-97% across the full 2-minute, 50-VU reproduction and
+> recovered after every peak (never pinned at the ceiling). **Restarts: 0**
+> (down from 4). **Error rate:** zero *server-side* errors (`db_errors_total`
+> never incremented); the 72% of k6 checks that still show "failed" are k6's
+> own 120s client timeout under this synthetic 50-way-concurrent load, not
+> crashes or application errors. At a **realistic** scale (3 concurrent
+> nightly-export callers, 30s): **0% errors**, each export completing in
+> 6.5-11.1s, 0 restarts — a clean win.
+>
+> Trade-off: pagination means ~100 sequential query round-trips per export
+> instead of one continuous stream, so it's slower per export under heavy
+> concurrency, and concurrent exports now queue behind the OPS-2202
+> connection pool rather than running fully in parallel. That's the correct
+> trade — bounded, predictable memory and zero crashes, using infrastructure
+> that's already understood, instead of a faster-but-fragile streaming
+> approach that reintroduced memory or connection-leak risk.
 
 ---
 

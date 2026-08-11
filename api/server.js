@@ -155,14 +155,51 @@ function notifyBedRegistry(_hospitalId) {
 // ---------------------------------------------------------------------------
 // Full patient export for the analytics/ETL team.
 // ---------------------------------------------------------------------------
-app.get('/api/patients/export', async (_req, res) => {
+app.get('/api/patients/export', async (req, res) => {
+  const pool = getPool();
+  const BATCH_SIZE = 1000;
+
+  // Pull the table in bounded keyset-paginated batches instead of one
+  // SELECT * over the whole table. Each batch is an ordinary pool.query()
+  // call -- the same safe, fully pool-managed API every other route uses --
+  // so peak memory is O(BATCH_SIZE) regardless of table size, and a client
+  // disconnect just stops the next batch from being written; no raw
+  // connections or driver internals to manage or leak.
+  res.setHeader('Content-Type', 'application/json');
+  res.write('{"data":[');
+  let first = true;
+  let count = 0;
+  let lastId = 0;
   try {
-    const pool = getPool();
-    const [rows] = await pool.query('SELECT * FROM patients');
-    res.json({ count: rows.length, data: rows });
+    for (;;) {
+      if (req.destroyed || res.destroyed) break;
+      const [rows] = await pool.query(
+        'SELECT * FROM patients WHERE id > ? ORDER BY id LIMIT ?',
+        [lastId, BATCH_SIZE]
+      );
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const ok = res.write((first ? '' : ',') + JSON.stringify(row));
+        first = false;
+        count += 1;
+        // If the client is reading slower than we're fetching, wait for the
+        // socket to drain before pulling more batches -- otherwise a slow
+        // consumer still lets us buffer the whole export in Node's internal
+        // write queue, which defeats the point of paginating the DB side.
+        if (!ok) {
+          await new Promise((resolve) => {
+            res.once('drain', resolve);
+            res.once('close', resolve);
+          });
+        }
+      }
+      lastId = rows[rows.length - 1].id;
+      if (rows.length < BATCH_SIZE) break;
+    }
+    res.end(`],"count":${count}}`);
   } catch (err) {
     dbErrorsTotal.inc({ route: '/api/patients/export', code: err.code || 'UNKNOWN' });
-    res.status(500).json({ error: err.code || 'ERROR', message: err.message });
+    res.end();
   }
 });
 

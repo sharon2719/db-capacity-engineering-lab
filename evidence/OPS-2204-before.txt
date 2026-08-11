@@ -1,0 +1,48 @@
+=== Code (before) ===
+app.get('/api/patients/export', ...) :
+  const [rows] = await pool.query('SELECT * FROM patients');   // no LIMIT
+  res.json({ count: rows.length, data: rows });                // one giant JSON blob
+
+=== docker-compose.yml (deliberate local setup, already documented in the repo) ===
+NODE_OPTIONS: "--max-old-space-size=256"   -- V8 believes it can grow to 256MB
+mem_limit: 160m                            -- but the cgroup caps the container at 160MB
+This mismatch means a container-aware Node would GC under pressure, but V8 doesn't feel
+that pressure until near 256MB -- well past the real 160MB ceiling -- so the kernel
+OOM-killer, not V8, ends up terminating the process.
+
+=== Reproduce-OPS-2204.js (50 VUs, 2 minutes, full unbounded export) ===
+docker stats snapshots during the run:
+  MEM% climbed to 99.93%, then 99.94% within the first ~10-20s
+docker inspect polling caught the transition directly:
+  {{.State.Status}}=restarting  RestartCount=2  OOMKilled=true  ExitCode=137   (137 = 128+SIGKILL)
+Final RestartCount after the full 2-minute run: 4   (repeated crash-loop, `restart: unless-stopped`)
+docker logs: no app-level error lines -- just repeated "capacity-api listening on :3000",
+one per restart. This is a hard kill, not a graceful error path.
+
+k6 summary:
+  checks_succeeded: 0.00%  (0 out of 17219)
+  checks_failed:    100.00%
+  http_req_failed:  100.00%
+  Most failures were literal socket EOF (connection reset), consistent with the
+  process being SIGKILLed mid-response.
+
+=== Disproving/confirming the ticket's "it takes down other users too" claim ===
+Ran /api/patients/export (50 VUs) concurrently with /api/patients/recent (5 VUs), 40s:
+  recent_200: 6   recent_err: 5   (recent, normally <10ms, now failing/erroring
+    outright while the service thrashes -- some successes still took avg 5.85s,
+    med 5.45s). CONFIRMS the ticket: unrelated normal traffic is degraded/broken
+    too, because the whole process (not just the export handler) gets OOM-killed
+    and restarted, taking every in-flight request down with it.
+
+=== Capacity math ===
+Row size (measured earlier, OPS-2201 investigation): ~240 bytes/row raw.
+Full table: ~100,000 rows -> ~24MB of raw column data alone.
+As one JSON response, the driver must hold BOTH the full array of ~100,000 JS row
+objects AND (during res.json()) the fully-built JSON string/buffer for the response
+-- two full-size copies of the data alive simultaneously, well north of 40-50MB for
+one request, before accounting for V8/driver object overhead. A single such request,
+layered on top of the process's baseline ~30-40MB footprint, is already a large
+fraction of the 160MB cgroup limit; a second concurrent caller (or the retries an
+ETL job issues after a timeout) pushes it over. This is unbounded, O(N) memory that
+scales with table size -- it will keep getting worse as the "~100,000 rows and
+climbing" ticket note describes, with no code change required to make it fail sooner.

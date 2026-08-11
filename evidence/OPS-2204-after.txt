@@ -1,0 +1,72 @@
+=== Fix applied (api/server.js), final version ===
+Replaced the single unbounded `SELECT * FROM patients` with keyset-paginated
+batches of 1000 rows (`WHERE id > ? ORDER BY id LIMIT 1000`), writing each row
+to the HTTP response as it's fetched, using the ordinary `pool.query()` API
+(the same safe, fully pool-managed call every other route already uses).
+Backpressure: after each `res.write()`, if it returns false, we await the
+response's 'drain' (or 'close', so a disconnected client can't hang us
+forever) before writing more -- so peak memory is bounded by batch size,
+not by how fast the DB can produce rows vs. how fast the client reads them.
+
+=== Two dead ends on the way to this fix (kept because they're informative) ===
+
+Attempt 1 -- raw mysql2 connection streaming (`connection.query(sql).stream()`):
+  Fixed the OOM crash (memory bounded, 0 restarts under the 2-minute, 50-VU
+  reproduction), BUT introduced a worse, silent failure: when a k6 client hit
+  its own 120s timeout and disconnected mid-stream, our `res.write()`
+  backpressure left the DB stream paused waiting for a 'drain' event that a
+  dead socket never sends -- so `conn.release()` never ran. Enough aborted
+  clients across the run leaked every pool connection, and the ENTIRE service
+  (every route, not just export) went silently unresponsive with 0% CPU and
+  0 restarts -- worse than crashing, because nothing signals a problem.
+  Root cause of the leak: confirmed via `SHOW PROCESSLIST` -- MySQL showed
+  several genuinely idle ("Sleep") connections that Node's pool still
+  considered "checked out."
+
+Attempt 2 -- patched attempt 1 by calling `conn.connection.destroy()` on
+  client disconnect (bypassing the pool's own lifecycle management to avoid
+  reusing a possibly mid-result-set connection): this corrupted the pool's
+  internal bookkeeping instead -- after one such disconnect, MySQL's
+  `Threads_connected` dropped to 1 (i.e. the app pool had *zero* live
+  connections) and it never recovered; every DB-touching route hung forever.
+  Lesson: reaching into a driver's internals to "fix" a leak is itself a good
+  way to introduce a worse bug. Discarded in favor of never opening a raw
+  connection in the first place (final fix above uses only `pool.query()`).
+
+=== Verification of the final fix ===
+
+Single export, sanity check:
+  curl .../api/patients/export -> count=100000, rows.length=100000 (correct, complete)
+
+Disconnect safety (5x aborted requests, `curl --max-time 1`, back to back):
+  /api/patients/recent immediately after: status=200, time=12ms
+  SHOW STATUS LIKE 'Threads_connected': 2   (no leak)
+
+Full official reproduction (reproduce-OPS-2204.js: 50 VUs, 2 minutes):
+  RestartCount: 0 -> 0   (was 0 -> 4 before any fix)
+  docker stats MEM% fluctuated 26%-97% across the run (never pinned at 100%,
+  came back down after each peak -- bounded, not runaway)
+  db_errors_total: absent/zero -- no server-side errors at all
+  checks_succeeded: 28% (14/50); the other 36 hit k6's own 120s client
+  timeout (http_req_duration med for ALL iterations ~2min), not a crash or
+  an application error -- confirmed via the empty error metric above.
+  /api/patients/recent immediately after the run: status=200, time=16ms
+
+Realistic scenario -- 3 concurrent nightly-export callers, 30s (a real ETL
+job is not 50-way concurrent with itself):
+  http_req_failed: 0.00%  (0 out of 12)
+  http_req_duration: avg=8.52s med=8.58s p95=10.31s
+  RestartCount: unchanged (0)
+  Clean win: every export completes correctly in single-digit seconds, no
+  errors, no crash.
+
+=== Trade-off ===
+Paginating into 100 sequential round trips (1000 rows/batch for 100,000 rows)
+is slower per export than one continuous streamed result set would be --
+each batch pays its own query round-trip cost, and concurrent exports share
+the OPS-2202 connection pool, so many-at-once exports queue rather than
+crash. That is the correct trade: bounded, predictable memory and zero
+crashes, in exchange for existing infrastructure applying its own (already
+fixed, already understood) queueing behavior under extreme concurrency,
+instead of a fast but unbounded approach that reintroduces memory risk or an
+even harder-to-diagnose driver-internals leak.
