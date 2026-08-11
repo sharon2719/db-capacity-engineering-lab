@@ -426,13 +426,63 @@ Full k6 + `docker stats` output: [`evidence/baseline-k6.txt`](./evidence/baselin
 
 > Rank the four incidents by **blast radius** (threat to overall availability at
 > scale), justified with your measured numbers:
-> 1. ____________________________________________________________________
-> 2. ____________________________________________________________________
-> 3. ____________________________________________________________________
-> 4. ____________________________________________________________________
+>
+> 1. **OPS-2202 (connection pool starvation).** Broadest radius because the
+>    trigger is *ordinary* traffic growth on *any* endpoint, not a special
+>    action. A `connectionLimit: 2` pool shared by every route turned a
+>    trivial, indexed, sub-10ms query into a system-wide outage (p95=6.44s)
+>    at 2000 concurrent users — a plausible shift-change headcount for a
+>    hospital-wide system — while DB and app CPU sat at ~1%, so DB-side
+>    dashboards would show nothing wrong. Any future endpoint added to this
+>    API inherits this ceiling automatically.
+> 2. **OPS-2204 (OOM crash/restart loop).** When triggered, it takes the
+>    *entire* process down — confirmed collateral damage to unrelated traffic
+>    (`/api/patients/recent` broke too, med latency 5.45s, some outright
+>    errors) because the kernel SIGKILLs the whole Node process, not just the
+>    one request. Ranked below OPS-2202 only because the trigger is narrower
+>    (someone has to call the giant unbounded export; in practice that's a
+>    scheduled nightly job, not general user traffic) and the failure is at
+>    least *visible* (restarts, OOMKilled=true) rather than silent.
+> 3. **OPS-2201 (full scan + oversized search results).** Degrades a specific,
+>    important workflow badly (p95 53.69s vs. 158ms baseline) and, via the
+>    shared pool, spills over onto `recent-patients` (15.3s median during the
+>    storm) — but it doesn't take the whole process down, and the mechanism
+>    (missing index, `SELECT *` with no `LIMIT`) is comparatively easy to spot
+>    from a query plan.
+> 4. **OPS-2203 (hot-row lock contention).** Narrowest radius: confined to
+>    concurrent *admissions to the same hospital row*. Other hospitals and
+>    every other endpoint are unaffected (confirmed: this is a per-row
+>    InnoDB lock, not a table- or service-wide resource). Still critical for
+>    that one facility during a mass-casualty event, but it cannot, by
+>    construction, threaten platform-wide availability the way the others can.
 >
 > If you could ship only **one** fix before a launch, which and why?
-> ____________________________________________________________________________
+> The OPS-2202 pool resize (+ bounded queue). It's the highest-leverage fix
+> because it's the shared substrate every other route depends on, it's
+> triggerable by innocuous, everyday traffic (not a special drill or nightly
+> job), and it actively *amplified* two of the other three incidents (both
+> OPS-2201's and OPS-2204's collateral damage to `recent-patients` ran
+> through this same 2-connection ceiling). Fixing it first also makes the
+> other three easier to reason about in isolation, since their reproductions
+> stop being confounded by pool queueing.
 >
-> For each incident, what alert or dashboard would have caught it in production
-> *before* a user filed a ticket? ____________________________________________
+> For each incident, what alert or dashboard would have caught it in
+> production *before* a user filed a ticket?
+> - **OPS-2201:** a panel on rows-examined-vs-rows-returned per query (MySQL
+>   slow query log / `performance_schema`), or simply response payload size
+>   by route — either would have flagged "a routine search returns ~10,000
+>   rows and scans ~98,000" long before shift change.
+> - **OPS-2202:** an alert on the *application's own connection-pool queue
+>   depth / wait time*, not just DB-side metrics — this incident's defining
+>   feature is that every DB dashboard stays green while the app is fully
+>   saturated. Alert on the specific signature: app CPU low + request latency
+>   high + pool queue depth > 0 for more than a few seconds.
+> - **OPS-2203:** an alert on `sys.innodb_lock_waits` row count or
+>   `ER_LOCK_WAIT_TIMEOUT` rate — either would catch hot-row contention
+>   building up while throughput is still only mildly degraded, well before
+>   it collapses to near-zero.
+> - **OPS-2204:** an alert on container memory-vs-limit ratio sustained above
+>   ~80%, and on `container_restart_count` — page on the *first* restart,
+>   not the fourth. `nodejs_heap_size_used_bytes` trending toward the cgroup
+>   limit (not just toward `--max-old-space-size`) would have caught this
+>   well before the kernel had to intervene.
