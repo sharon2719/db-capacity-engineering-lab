@@ -28,7 +28,7 @@
     },
     {
       "id": 2,
-      "title": "p95 latency by route",
+      "title": "p95 latency by route (OPS-2201)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
@@ -44,7 +44,7 @@
     },
     {
       "id": 3,
-      "title": "API memory vs container limit (OOM watch)",
+      "title": "API memory vs container limit (OPS-2204 OOM watch)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
@@ -60,7 +60,15 @@
             ]
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "restarts (15m)" },
+            "properties": [
+              { "id": "unit", "value": "short" },
+              { "id": "custom.axisPlacement", "value": "right" }
+            ]
+          }
+        ]
       },
       "targets": [
         {
@@ -74,12 +82,18 @@
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "nodejs_heap_size_used_bytes",
           "legendFormat": "heap used"
+        },
+        {
+          "refId": "C",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "changes(process_start_time_seconds{job=\"capacity-api\"}[15m])",
+          "legendFormat": "restarts (15m)"
         }
       ]
     },
     {
       "id": 4,
-      "title": "DB errors by code",
+      "title": "DB errors by code (OPS-2203 lock waits)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
@@ -90,6 +104,34 @@
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "sum(rate(db_errors_total[1m])) by (code)",
           "legendFormat": "{{code}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "DB pool connections (OPS-2202 saturation)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "db_pool_connections{state=\"total\"}",
+          "legendFormat": "total"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "db_pool_connections{state=\"free\"}",
+          "legendFormat": "free"
+        },
+        {
+          "refId": "C",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "db_pool_connections{state=\"queued\"}",
+          "legendFormat": "queued"
         }
       ]
     }

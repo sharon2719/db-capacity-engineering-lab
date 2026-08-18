@@ -1,0 +1,21 @@
+=== C4 evidence: /readyz flips to 503 when the DB secret is rotated to a wrong value, then recovers ===
+
+--- 1. Baseline: /readyz healthy (before breaking the secret) ---
+(captured earlier in this session: {"ready":true} -> HTTP 200)
+
+--- 2. Secret rotated to a wrong password, capacity-api recreated ---
+$ curl -s -w "\nHTTP %{http_code}\n" http://localhost:3000/readyz
+{"ready":false,"reason":"DB_UNREACHABLE","detail":"ER_ACCESS_DENIED_ERROR"}
+HTTP 503
+
+--- 3. Secret fixed (correct password restored), capacity-api recreated ---
+$ curl -s -w "\nHTTP %{http_code}\n" http://localhost:3000/readyz
+{"ready":true}
+HTTP 200
+
+Note: this was run against the local docker-compose MySQL (env-var
+credential fallback path in secrets.js), not the deployed LocalStack
+EC2/Secrets Manager/nginx path -- that requires a live LocalStack
+deployment (see FIDELITY.md / LAB_JOURNAL.md for status). The readyz
+state-transition mechanism itself (checkDb() -> 503 on auth failure) is
+identical code either way.

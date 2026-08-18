@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars and fill in with your own values.
+# terraform.tfvars is gitignored -- never commit real Aiven credentials here.
+
+db_host        = "your-service-abc123.aivencloud.com"
+db_port        = 12691
+db_username    = "avnadmin"
+db_password    = "REPLACE_ME"
+db_name        = "capacity_lab"
+
+# Produced by the CI pipeline's docker-tag step: localstack-ec2/<service_name>:ami-<sha12>
+app_image_tag  = "localstack-ec2/capacity-api:ami-000000000000"

@@ -1,0 +1,3 @@
+table_name	row_count
+patients	10000
+hospitals	5

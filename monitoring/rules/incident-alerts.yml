@@ -1,0 +1,53 @@
+groups:
+  - name: incident-replay
+    rules:
+      - alert: OPS2201HighLatency
+        expr: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{route=~"/api/patients.*"}[5m])) by (le, route)) > 1
+        for: 2m
+        labels:
+          severity: warning
+          incident: OPS-2201
+        annotations:
+          summary: "p95 latency over 1s on {{ $labels.route }}"
+          description: "Per-route p95 request latency has exceeded 1s for 2m on {{ $labels.route }} -- consistent with an unindexed/full-scan query path (OPS-2201)."
+
+      - alert: OPS2202PoolSaturated
+        # queued>0 alone misses saturation where mysql2 rejects new callers
+        # outright once its internal queue is full, instead of growing
+        # `queued` -- free==0 with total at the configured limit is the more
+        # reliable "no capacity left" signal; queued>0 still catches the
+        # softer case where callers are waiting rather than being rejected.
+        expr: (db_pool_connections{state="free"} == 0 and db_pool_connections{state="total"} >= 20) or db_pool_connections{state="queued"} > 0
+        for: 1m
+        labels:
+          severity: warning
+          incident: OPS-2202
+        annotations:
+          summary: "MySQL connection pool has no spare capacity"
+          description: "The pool has had zero free connections (at its configured limit) or a non-empty wait queue for over 1m -- saturated even if the database itself is idle (OPS-2202)."
+
+      - alert: OPS2203LockWaitTimeout
+        # increase() needs two samples to compute a rate, so it can't see a
+        # brand-new label set's very first nonzero value -- a counter that
+        # jumps from "absent" straight to 1 shows increase()==0 until a
+        # SECOND occurrence creates an observable delta. For a rare, critical
+        # error like this, "has it ever happened" is the right question, so
+        # alert on the raw counter directly instead.
+        expr: db_errors_total{code="ER_LOCK_WAIT_TIMEOUT"} > 0
+        for: 0m
+        labels:
+          severity: critical
+          incident: OPS-2203
+        annotations:
+          summary: "MySQL lock wait timeouts detected"
+          description: "At least one ER_LOCK_WAIT_TIMEOUT in the last 5m -- a long-held row lock is blocking concurrent admits (OPS-2203)."
+
+      - alert: OPS2204MemoryPressureOrRestart
+        expr: (process_resident_memory_bytes{job="capacity-api"} / (512 * 1024 * 1024) > 0.9) or (up{job="capacity-api"} == 0)
+        for: 30s
+        labels:
+          severity: critical
+          incident: OPS-2204
+        annotations:
+          summary: "capacity-api approaching its memory limit or is down"
+          description: "RSS is above 90% of the 512MB container limit, or the process is unreachable -- likely an OOM kill and restart in progress (OPS-2204)."

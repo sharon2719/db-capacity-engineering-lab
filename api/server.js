@@ -16,7 +16,8 @@
 
 const express = require('express');
 const client = require('prom-client');
-const { getPool, getMongo } = require('./database');
+const { initPool, getPool, getMongo, checkDb, isPoolSaturated, getPoolStats } = require('./database');
+const { getSecretSource } = require('./secrets');
 
 const app = express();
 app.use(express.json());
@@ -54,6 +55,17 @@ const dbErrorsTotal = new client.Counter({
   registers: [register],
 });
 
+// OPS-2202 signal: pool saturation is invisible from db_errors_total alone
+// (a queued request isn't an error, it's a wait) -- this exposes the pool's
+// internal state directly so an alert can catch "queue is backing up" before
+// callers start timing out.
+const dbPoolConnections = new client.Gauge({
+  name: 'db_pool_connections',
+  help: 'MySQL connection pool state (total/free/queued/limit)',
+  labelNames: ['state'],
+  registers: [register],
+});
+
 // Per-request timing + counting middleware
 app.use((req, res, next) => {
   const end = httpRequestDuration.startTimer();
@@ -67,11 +79,53 @@ app.use((req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Health & metrics
+// Liveness, readiness, secrets debug & metrics
 // ---------------------------------------------------------------------------
-app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+
+// /healthz: is the process alive? No dependency checks — nginx and orchestrators
+// use this to decide whether to restart the process, not whether to route to it.
+app.get('/healthz', (_req, res) => res.json({ status: 'alive' }));
+
+// /readyz: can this instance actually serve traffic? 503 when the DB is
+// unreachable, the connection pool is saturated, or the boot-time secret
+// resolution failed. nginx uses this for upstream health — a not-ready
+// instance receives no traffic.
+app.get('/readyz', async (_req, res) => {
+  const secretSource = getSecretSource();
+  if (!secretSource.resolved) {
+    return res.status(503).json({
+      ready: false,
+      reason: 'SECRET_UNRESOLVED',
+      detail: secretSource.error || 'DB secret not yet resolved',
+    });
+  }
+
+  if (isPoolSaturated()) {
+    return res.status(503).json({ ready: false, reason: 'POOL_SATURATED', stats: getPoolStats() });
+  }
+
+  const dbCheck = await checkDb(1000);
+  if (!dbCheck.ok) {
+    return res.status(503).json({ ready: false, reason: 'DB_UNREACHABLE', detail: dbCheck.reason });
+  }
+
+  res.json({ ready: true });
+});
+
+// Debug endpoint the C8 verify step checks: proves creds came from Secrets
+// Manager (an ARN + version), never the secret value itself.
+app.get('/debug/secret-source', (_req, res) => {
+  res.json(getSecretSource());
+});
 
 app.get('/metrics', async (_req, res) => {
+  const stats = getPoolStats();
+  if (stats) {
+    dbPoolConnections.set({ state: 'total' }, stats.total ?? 0);
+    dbPoolConnections.set({ state: 'free' }, stats.free ?? 0);
+    dbPoolConnections.set({ state: 'queued' }, stats.queued ?? 0);
+    dbPoolConnections.set({ state: 'limit' }, stats.limit ?? 0);
+  }
   res.set('Content-Type', register.contentType);
   res.end(await register.metrics());
 });
@@ -217,9 +271,22 @@ app.get('/api/audit/ping', async (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Boot
+// Boot — resolve DB creds from Secrets Manager and open the pool before
+// accepting traffic. A failure here does not crash the process: it still
+// listens so /healthz reports alive while /readyz correctly reports 503,
+// which is what lets nginx pull a not-ready instance out of rotation.
 // ---------------------------------------------------------------------------
-app.listen(PORT, () => {
-  // eslint-disable-next-line no-console
-  console.log(`capacity-api listening on :${PORT} (metrics at /metrics)`);
-});
+async function boot() {
+  try {
+    await initPool();
+  } catch (err) {
+    console.error(`boot: DB pool initialization failed: ${err.message}`);
+  }
+
+  app.listen(PORT, () => {
+    // eslint-disable-next-line no-console
+    console.log(`capacity-api listening on :${PORT} (metrics at /metrics)`);
+  });
+}
+
+boot();
