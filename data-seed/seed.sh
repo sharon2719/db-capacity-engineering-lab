@@ -21,9 +21,14 @@ MYSQL_PORT="${MYSQL_PORT:-3306}"
 MYSQL_USER="${MYSQL_USER:-root}"
 MYSQL_PASSWORD="${MYSQL_PASSWORD:-labpassword}"
 MYSQL_DATABASE="${MYSQL_DATABASE:-capacity_lab}"
-ROW_COUNT="${ROW_COUNT:-100000}"
+ROW_COUNT="${ROW_COUNT:-10000}"
 
 MYSQL=(mysql -h "${MYSQL_HOST}" -P "${MYSQL_PORT}" -u "${MYSQL_USER}" "-p${MYSQL_PASSWORD}")
+# Aiven requires TLS; the local docker-compose MySQL doesn't use it, so this
+# only activates when MYSQL_SSL_CA is set (Aiven's downloaded ca.pem).
+if [ -n "${MYSQL_SSL_CA:-}" ]; then
+  MYSQL+=(--ssl-mode=REQUIRED "--ssl-ca=${MYSQL_SSL_CA}")
+fi
 
 echo ">> Waiting for MySQL at ${MYSQL_HOST}:${MYSQL_PORT} ..."
 until "${MYSQL[@]}" -e "SELECT 1" >/dev/null 2>&1; do

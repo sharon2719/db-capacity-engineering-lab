@@ -1,0 +1,21 @@
+{
+  "_comment": "E2 design deliverable, not applied by Terraform. See README.md 'E2 -- OIDC design' for the full write-up including the deploy-job snippet and the answer to what breaks if sub is wildcarded.",
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": "repo:sharon2719/db-capacity-engineering-lab:ref:refs/heads/main"
+        }
+      }
+    }
+  ]
+}

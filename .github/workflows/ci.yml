@@ -1,0 +1,278 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Default to no permissions; each job opts into exactly what it needs.
+permissions: {}
+
+env:
+  APP_IMAGE: capacity-api
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Gate 1: secrets in the repo + full git history. No `uses:` action here on
+  # purpose -- one fewer third party in the secret-scanning path. Pinned by
+  # checksum instead of trusting a tag.
+  #
+  # What this gate does NOT catch: secrets that are encoded, split across
+  # lines/variables, or injected only at runtime (env vars, fetched from a
+  # vault) never touch a matched pattern in the diff.
+  # ---------------------------------------------------------------------------
+  gitleaks:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history -- gitleaks scans the whole log, not just HEAD
+          persist-credentials: false
+
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          version=8.30.1
+          asset=gitleaks_${version}_linux_x64.tar.gz
+          expected=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          curl -sSL -o "$asset" "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${asset}"
+          echo "${expected}  ${asset}" | sha256sum -c -
+          tar -xzf "$asset" gitleaks
+          sudo mv gitleaks /usr/local/bin/gitleaks
+
+      - name: gitleaks detect (repo + full history)
+        run: |
+          mkdir -p evidence/03-secrets
+          gitleaks detect --source . --log-opts="--all" --redact -v \
+            --report-format json --report-path evidence/03-secrets/gitleaks.json
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: gitleaks-report
+          path: evidence/03-secrets/gitleaks.json
+
+  # ---------------------------------------------------------------------------
+  # Gate 2: Terraform + Dockerfile misconfig.
+  #
+  # What this gate does NOT catch: logic errors that are valid config (e.g. an
+  # overly-broad IAM policy that isn't flagged by trivy's rule set), or drift
+  # between what's declared and what LocalStack actually enforces.
+  # ---------------------------------------------------------------------------
+  trivy-config:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: trivy config scan (Terraform + Dockerfile)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: json
+          output: evidence/05-gates/trivy-config.json
+          exit-code: 1
+          severity: HIGH,CRITICAL
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: trivy-config-report
+          path: evidence/05-gates/trivy-config.json
+
+  # ---------------------------------------------------------------------------
+  # Gate 3: GitHub Actions security flaws (unpinned tags, injection, excessive
+  # permissions). Run against this very workflow file.
+  #
+  # What this gate does NOT catch: a malicious commit already sitting at a SHA
+  # you've pinned to, a compromised maintainer, or a zero-day in zizmor itself.
+  # ---------------------------------------------------------------------------
+  zizmor:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install zizmor (pinned)
+        run: pip install zizmor==1.29.0
+
+      - name: zizmor .github/workflows
+        run: |
+          mkdir -p evidence/05-gates
+          zizmor --format plain .github/workflows | tee evidence/05-gates/zizmor.txt
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: zizmor-report
+          path: evidence/05-gates/zizmor.txt
+
+  # ---------------------------------------------------------------------------
+  # Build, scan, deploy to LocalStack (in-runner), verify. Runs only once the
+  # three gates above are green. This is the one job that touches the
+  # LOCALSTACK_AUTH_TOKEN secret -- it is not a scan job, so it's exempt from
+  # the no-secrets rule above, but it still gets the least permission it needs.
+  #
+  # What image scanning does NOT catch: vulnerabilities with no CVE yet, or
+  # a base image that's clean today and vulnerable tomorrow (this only runs
+  # per-PR, not on a schedule).
+  # ---------------------------------------------------------------------------
+  build-scan-deploy:
+    needs: [gitleaks, trivy-config, zizmor]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute image tag
+        id: tag
+        run: echo "sha12=$(echo "${GITHUB_SHA}" | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: docker build (app image)
+        env:
+          SHA12: ${{ steps.tag.outputs.sha12 }}
+        run: docker build -t "${APP_IMAGE}:${SHA12}" ./api
+
+      - name: trivy image scan (fail HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.APP_IMAGE }}:${{ steps.tag.outputs.sha12 }}
+          format: json
+          output: evidence/05-gates/trivy-image.json
+          exit-code: 1
+          severity: HIGH,CRITICAL
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: trivy-image-report
+          path: evidence/05-gates/trivy-image.json
+
+      - name: Tag image as the AMI user-data will docker-run
+        env:
+          SHA12: ${{ steps.tag.outputs.sha12 }}
+        run: docker tag "${APP_IMAGE}:${SHA12}" "localstack-ec2/${APP_IMAGE}:ami-${SHA12}"
+
+      - name: Start LocalStack (in-runner)
+        uses: localstack/setup-localstack@7c8a0cb3405bc58be4c8f763f812aa000bc46303 # v0.3.2
+        with:
+          image-tag: latest
+          install-awslocal: true
+        env:
+          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+
+      - name: Install tflocal
+        run: pip install terraform-local
+
+      # CI is ephemeral (LocalStack starts fresh in the runner every time and
+      # is discarded at the end), so this uses local state rather than the
+      # S3+DynamoDB backend the persistent Codespace/dev workflow uses for
+      # C1's evidence -- there is nothing to reconcile between runs.
+      - name: terraform init (local backend for CI)
+        working-directory: terraform
+        run: terraform init -backend=false
+
+      - name: tflocal apply
+        working-directory: terraform
+        run: |
+          tflocal apply -auto-approve \
+            -var="app_image_tag=localstack-ec2/${APP_IMAGE}:ami-${SHA12}" \
+            -var="db_host=${AIVEN_DB_HOST}" \
+            -var="db_port=${AIVEN_DB_PORT}" \
+            -var="db_username=${AIVEN_DB_USERNAME}" \
+            -var="db_password=${AIVEN_DB_PASSWORD}"
+        env:
+          SHA12: ${{ steps.tag.outputs.sha12 }}
+          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+          AIVEN_DB_HOST: ${{ secrets.AIVEN_DB_HOST }}
+          AIVEN_DB_PORT: ${{ secrets.AIVEN_DB_PORT }}
+          AIVEN_DB_USERNAME: ${{ secrets.AIVEN_DB_USERNAME }}
+          AIVEN_DB_PASSWORD: ${{ secrets.AIVEN_DB_PASSWORD }}
+
+      - name: plan-after-apply must be empty
+        working-directory: terraform
+        run: |
+          tflocal plan -detailed-exitcode \
+            -var="app_image_tag=localstack-ec2/${APP_IMAGE}:ami-${SHA12}" \
+            -var="db_host=${AIVEN_DB_HOST}" \
+            -var="db_port=${AIVEN_DB_PORT}" \
+            -var="db_username=${AIVEN_DB_USERNAME}" \
+            -var="db_password=${AIVEN_DB_PASSWORD}"
+        env:
+          SHA12: ${{ steps.tag.outputs.sha12 }}
+          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+          AIVEN_DB_HOST: ${{ secrets.AIVEN_DB_HOST }}
+          AIVEN_DB_PORT: ${{ secrets.AIVEN_DB_PORT }}
+          AIVEN_DB_USERNAME: ${{ secrets.AIVEN_DB_USERNAME }}
+          AIVEN_DB_PASSWORD: ${{ secrets.AIVEN_DB_PASSWORD }}
+
+      - name: make verify
+        run: make verify
+        env:
+          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+
+      # TODO(C7): four k6 incident replays + alert-firing assertions run here
+      # against the deployed stack, writing evidence/07-incidents/<id>/. Not
+      # yet wired into CI -- see LAB_JOURNAL.md for status.
+
+      - name: tflocal destroy
+        if: always()
+        working-directory: terraform
+        run: |
+          tflocal destroy -auto-approve \
+            -var="app_image_tag=localstack-ec2/${APP_IMAGE}:ami-${SHA12}" \
+            -var="db_host=${AIVEN_DB_HOST}" \
+            -var="db_port=${AIVEN_DB_PORT}" \
+            -var="db_username=${AIVEN_DB_USERNAME}" \
+            -var="db_password=${AIVEN_DB_PASSWORD}"
+        env:
+          SHA12: ${{ steps.tag.outputs.sha12 }}
+          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+          AIVEN_DB_HOST: ${{ secrets.AIVEN_DB_HOST }}
+          AIVEN_DB_PORT: ${{ secrets.AIVEN_DB_PORT }}
+          AIVEN_DB_USERNAME: ${{ secrets.AIVEN_DB_USERNAME }}
+          AIVEN_DB_PASSWORD: ${{ secrets.AIVEN_DB_PASSWORD }}
